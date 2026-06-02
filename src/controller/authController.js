@@ -1,0 +1,230 @@
+const jwt = require("jsonwebtoken");
+const generateOTP = require("../services/otpGenerator");
+const pool = require("../config/db");
+const bcrypt = require("bcrypt");
+const checkRateLimit = require("../services/checkRateLimit");
+
+
+
+// send OTP to user
+exports.sendOtp = async (req, res) => {
+
+    try {
+
+        const { phone } = req.body;
+
+        if (!phone || phone.length !== 10) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid phone number"
+            });
+        }
+
+        //query for check existing user
+        const [existingUser] = await pool.query(
+            "SELECT * FROM users WHERE phone = ?",
+            [phone]
+        );
+
+        if (existingUser.length > 0) {
+            return res.status(400).json({
+                success: false,
+                message: "User already exists"
+            });
+        }
+
+        const rateLimitResult = await checkRateLimit(phone);
+
+        if (!rateLimitResult.allowed) {
+            return res.status(429).json({
+                success: false,
+                message: rateLimitResult.message
+            });
+        }
+
+        const otp = generateOTP();
+        // otp expiry for 5 min
+        const otpExpiry = Date.now() + 5 * 60 * 1000;
+
+        //query for insert user data with otp and otp expiry time
+        await pool.query(
+            `INSERT INTO otp_verifications (phone, otp, otpExpiry) VALUES (?, ?, ?)`,
+            [phone, otp, otpExpiry]
+        );
+
+
+        res.status(200).json({
+            success: true,
+            message: "OTP sent successfully",
+            otp: otp
+        });
+
+        await pool.query(
+            "INSERT INTO otp_requests (phone) VALUES (?)",
+            [phone]
+        );
+
+    } catch (error) {
+        res.status(500).json({
+
+            success: false,
+            message: "Server error" + error.message
+        });
+
+    }
+}
+
+//verify OTP and create user
+exports.verifyOtp = async (req, res) => {
+
+    try {
+
+        const { phone, otp } = req.body;
+
+        if (!phone || phone.length !== 10 || !otp || otp.length !== 6) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid phone number or OTP"
+            });
+        }
+
+        //query for get the latest otp for the phone number
+        const [rows] = await pool.query(
+            `SELECT * FROM otp_verifications WHERE phone = ? AND otp = ?
+            ORDER BY id DESC LIMIT 1`,
+            [phone, otp]
+        );
+
+        if (rows.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid OTP"
+            });
+
+        }
+
+        const otpData = rows[0];
+
+        if (otpData.otpExpiry < Date.now()) {
+            return res.status(400).json({
+                success: false,
+                message: "OTP expired"
+            });
+        }
+
+        //query for create user after successful otp verification
+        const tempToken = jwt.sign(
+            {
+                phone: phone,
+                verified: true
+            },
+            process.env.JWT_SECRET,
+            {
+                expiresIn: "10m"
+            }
+        );
+
+
+        //delete the otp record after successful verification
+        await pool.query(
+            "DELETE FROM otp_verifications WHERE phone = ?",
+            [phone]
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "OTP verified successfully",
+            tempToken
+        });
+
+
+
+    } catch (error) {
+
+        res.status(500).json({
+
+            success: false,
+            message: "Server error" + error.message
+        });
+    }
+
+}
+
+
+// signup user after otp verification
+exports.signup = async (req, res) => {
+    try {
+        const {
+            name,
+            email,
+            phone,
+            password,
+            confirmPassword,
+            gender
+        } = req.body;
+
+        if (!name || !email || !phone || !password || !confirmPassword || !gender) {
+            return res.status(400).json({
+                success: false,
+                message: "All fields are required"
+            });
+        }
+
+        if (password !== confirmPassword) {
+            return res.status(400).json({
+                success: false,
+                message: "Password and confirm password do not match"
+            });
+        }
+
+        // Check existing user
+        const [existingUser] = await pool.query(
+            `SELECT id FROM users WHERE email = ? OR phone = ?`,
+            [email, phone]
+        );
+
+        if (existingUser.length > 0) {
+            return res.status(400).json({
+                success: false,
+                message: "User already exists"
+            });
+        }
+
+        if (password.length < 6) {
+            return res.status(400).json({
+                success: false,
+                message: "Password must be at least 6 characters long"
+            });
+        }
+
+        // Hash password
+        const hashedPassword = await bcrypt.hash(password, 10);
+
+        // Insert user
+        const [result] = await pool.query(
+            `INSERT INTO users (name, email, phone, password, gender)
+             VALUES (?, ?, ?, ?, ?)`,
+            [name, email, phone, hashedPassword, gender]
+        );
+
+        res.status(201).json({
+            success: true,
+            message: "Signup successful",
+            user: {
+                id: result.insertId,
+                name: name,
+                email: email,
+                phone: phone,
+                gender: gender
+            }
+        });
+
+    } catch (error) {
+        console.error(error);
+
+        res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
